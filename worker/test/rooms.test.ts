@@ -303,6 +303,90 @@ describe("round flow", () => {
     expect(holders).toEqual([b.playerId]);
   });
 
+  it("a Chart-Only receiver gets the chartonly package and the Mirror round starts", () => {
+    const w = new World();
+    const lvl = TestLevel.create("HeavyMirror", 400_000);
+    const a = w.connect("A", [lvl]);
+    const b = w.connect("B", [], { fnfChartOnly: true });
+    const id = a.create({ mode: Protocol.ModeMirror, maxPlayers: 2 });
+    b.join(id);
+    expect(a.pickLocal(lvl).ok).toBe(true);
+    const ups = a.all<TransferUploadPacket>(Protocol.TransferUpload);
+    expect(ups.map((u) => u.variant)).toEqual([Protocol.VariantChartOnly]);
+    const chartBytes = TestLevel.package(30_000);
+    expect(w.upload(ups[0].transferId, ups[0].token, chartBytes, { chunked: true }).ok).toBe(true);
+    const down = download(b);
+    expect(down.variant).toBe(Protocol.VariantChartOnly);
+    expect(down.fileHash).toBe(sha256(chartBytes));
+    // What the game sends: progress, then CompleteDownload, then "ready".
+    b.levelStatus(lvl.hash, Protocol.LevelDownloading, 0.5);
+    b.completeDownload(down.transferId);
+    b.levelStatus(lvl.hash, Protocol.LevelReady, 1);
+    expect(b.state.members.every((m) => m.levelStatus === Protocol.LevelReady)).toBe(true);
+    expect(b.ready().ok).toBe(true);
+    expect(b.state.phase).toBe(Protocol.PhaseLoading);
+    expect(b.state.levels!.find((l) => l.hash === lvl.hash)!.holders).toEqual([a.playerId]);
+  });
+
+  it("progress reports keep a slow download alive past the stall timeout", () => {
+    const w = new World({ stallTimeoutSeconds: 60 });
+    const lvl = TestLevel.create("Slow");
+    const a = w.connect("A", [lvl]);
+    const b = w.connect("B");
+    const id = a.create({ mode: Protocol.ModeMirror, maxPlayers: 2 });
+    b.join(id);
+    a.pickLocal(lvl);
+    const up = upload(a);
+    w.upload(up.transferId, up.token, lvl.bytes);
+    download(b);
+    for (let i = 1; i <= 4; i++) {
+      w.advance(40_000);
+      b.levelStatus(lvl.hash, Protocol.LevelDownloading, i * 0.2);
+    }
+    expect(b.all(Protocol.TransferFailed)).toHaveLength(0);
+    w.advance(61_000); // no more reports: now it times out
+    expect(b.all(Protocol.TransferFailed)).toHaveLength(1);
+  });
+
+  it("an osu! set too big with its video is sent to everybody without it", () => {
+    const w = new World({ maxUploadMegabytes: 1 });
+    const osu = TestLevel.osu("Heavy", 3_000_000, 500_000);
+    const a = w.connect("A", [osu]);
+    const b = w.connect("B");
+    const id = a.create({ mode: Protocol.ModeMirror, maxPlayers: 2 });
+    b.join(id);
+    expect(b.state.levels!.some((l) => l.hash === osu.hash)).toBe(true);
+
+    expect(a.pickLocal(osu).ok).toBe(true);
+    expect(b.chatHas("too big to send with its video")).toBe(true);
+    const ups = a.all<TransferUploadPacket>(Protocol.TransferUpload);
+    expect(ups.map((u) => u.variant)).toEqual([Protocol.VariantNoVideo]);
+    const bytes = TestLevel.package(50_000);
+    expect(w.upload(ups[0].transferId, ups[0].token, bytes).ok).toBe(true);
+    const down = download(b);
+    expect(down.variant).toBe(Protocol.VariantNoVideo);
+    b.completeDownload(down.transferId);
+    expect(b.state.members.every((m) => m.levelStatus === Protocol.LevelReady)).toBe(true);
+  });
+
+  it("the uploader's game can abort an upload: the pick is dropped right away", () => {
+    const w = new World();
+    const lvl = TestLevel.create("Broken");
+    const a = w.connect("A", [lvl]);
+    const b = w.connect("B");
+    const id = a.create({ mode: Protocol.ModeMirror, maxPlayers: 2 });
+    b.join(id);
+    expect(a.pickLocal(lvl).ok).toBe(true);
+    const up = upload(a);
+    // A stranger (wrong session / token) can't abort it.
+    w.run((fx) => w.registry.abortUpload(b.conn, up.transferId, up.token, "nope", fx));
+    w.run((fx) => w.registry.abortUpload(a.conn, up.transferId, "bad-token", "nope", fx));
+    expect(b.all(Protocol.SongRejected)).toHaveLength(0);
+    w.run((fx) => w.registry.abortUpload(a.conn, up.transferId, up.token, "the file is gone", fx));
+    expect(b.latest<{ reason: string }>(Protocol.SongRejected)!.reason).toContain("the file is gone");
+    expect(b.state.phase).toBe(Protocol.PhaseLobby);
+  });
+
   it("song types limit what can be picked", () => {
     const w = new World();
     const fnf = TestLevel.create("Fnf");

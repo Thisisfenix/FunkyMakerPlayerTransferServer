@@ -107,5 +107,12 @@ The server refuses protocol 3 clients with the usual "Update the game" message.
 3. **Packed uploads** (osu! `.osz`, FNF `chartonly`): send `X-File-Hash: <sha256 hex>` on
    `POST /complete` (chunked) or on `PUT /file`. The client already computes it for downloaders.
 4. **Single PUT** is limited to 100 MB by Workers; always prefer chunked uploads.
-5. Download progress: keep sending `SetLevelStatus(downloading, progress)` (the client already
-   does, every 5 %). The server no longer counts bytes itself; these reports keep the download alive.
+5. Download progress: keep sending `SetLevelStatus(downloading, progress)` (the client does, every
+   5 % and at least every 30 s, since 2026-11-28 also for room transfers, not only official levels).
+   The server no longer counts bytes itself; these reports keep the download alive.
+6. `AbortUpload(transferId, token, reason)` (2026-11-28): the uploader's game couldn't make or send
+   the file (packing failed, file gone, too big). The transfer fails right away (next holder, or the
+   pick is dropped with `SongRejected`) instead of after the stall timeout. Only the uploader's own
+   session with the transfer's upload token can do it.
+7. osu! sets bigger than `MAX_UPLOAD_MEGABYTES` with their video but not without it are always sent
+   as `novideo`, to everybody (plus a chat line), whatever their `osuSkipVideo`.
