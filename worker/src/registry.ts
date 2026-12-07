@@ -897,6 +897,8 @@ export class RoomRegistry {
 
     const stars = song.stars > 0 ? ` (★${song.stars.toFixed(1)})` : "";
     this.addSystemChat(room, `${m.session.username} picked ${song.name}${stars}.`, fx);
+    if (song.source === Protocol.SourceLocal && this.osuOnlyWithoutVideo(song))
+      this.addSystemChat(room, `${song.name} is too big to send with its video: it's sent without it (no video for those who download it).`, fx);
 
     if (song.source === Protocol.SourceLocal) this.startTransfer(room, fx);
     this.tryAdvanceRound(room, fx);
@@ -1231,6 +1233,18 @@ export class RoomRegistry {
     if (t && !t.objectKey) this.failTransfer(t, fx, reason, true);
   }
 
+  /**
+   * The uploader's game couldn't make / send the file (packing failed, the set is too big, the file is
+   * gone): ends the transfer now and tries the next holder, instead of waiting for the stall timeout.
+   */
+  abortUpload(connectionId: string, transferId: string, token: string, reason: string, fx: Effects): void {
+    const s = this.sessions.get(connectionId);
+    const t = this.transfers.get(transferId);
+    if (!s || !t || t.objectKey || t.uploaderId !== s.playerId || !secretEquals(t.uploadToken, token)) return;
+    const why = reason.trim().length > 0 ? clean(reason, 160) : "the sender's game couldn't send it";
+    this.failTransfer(t, fx, why, true);
+  }
+
   beginDownload(transferId: string, token: string): Ticket<DownloadTicket> {
     const t = this.transfers.get(transferId);
     if (!t || !t.objectKey) return { ok: false, error: "This transfer is not ready for download." };
@@ -1480,6 +1494,20 @@ export class RoomRegistry {
   private isUploading(room: Room, playerId: string): boolean {
     for (const x of this.transfers.values()) if (x.room === room && !x.objectKey && x.uploaderId === playerId) return true;
     return false;
+  }
+
+  /** An osu! set bigger than the server accepts with its video, that fits without it: sent to everybody without it. */
+  private osuOnlyWithoutVideo(song: SongInfo): boolean {
+    return song.kind === Protocol.KindOsu && song.sizeNoVideo > 0 && song.sizeNoVideo < song.size && song.size > this.maxUploadBytes;
+  }
+
+  /** Which file a member gets: osu! full / novideo (their setting, or novideo when the full set is too big), FNF full / chartonly. */
+  private variantFor(m: Member, song: SongInfo): string {
+    if (song.kind === Protocol.KindOsu)
+      return this.osuOnlyWithoutVideo(song) || (m.session.osuSkipVideo && song.sizeNoVideo > 0 && song.sizeNoVideo < song.size)
+        ? Protocol.VariantNoVideo
+        : Protocol.VariantFull;
+    return m.session.fnfChartOnly ? Protocol.VariantChartOnly : Protocol.VariantFull;
   }
 
   private hasSongForCurrentMode(m: Member, song: SongInfo): boolean {
@@ -1777,7 +1805,7 @@ export class RoomRegistry {
     const needers = room.members.filter((m) => !this.hasSongForCurrentMode(m, song));
     if (needers.length === 0) return;
 
-    const variants = variant !== null ? [variant] : [...new Set(needers.map((m) => variantFor(m, song)))];
+    const variants = variant !== null ? [variant] : [...new Set(needers.map((m) => this.variantFor(m, song)))];
     for (const v of variants) {
       if (room.song !== song && room.match?.info.song !== song) return; // the pick was dropped
       if ([...this.transfers.values()].some((x) => x.room === room && x.hash === song.hash && x.variant === v)) continue;
@@ -1806,7 +1834,7 @@ export class RoomRegistry {
         return;
       }
       for (const m of room.members) {
-        if (this.hasSongForCurrentMode(m, song) || variantFor(m, song) !== variant) continue;
+        if (this.hasSongForCurrentMode(m, song) || this.variantFor(m, song) !== variant) continue;
         m.levelState = Protocol.LevelFailed;
         fx.send(m.session.connectionId, Protocol.TransferFailed, { hash: song.hash, reason: "Nobody in the room can send this level." });
       }
@@ -1860,7 +1888,7 @@ export class RoomRegistry {
     const song = room.song ?? room.match?.info.song ?? null;
     if (!song || song.source !== Protocol.SourceLocal || this.hasSongForCurrentMode(m, song)) return;
 
-    const variant = variantFor(m, song);
+    const variant = this.variantFor(m, song);
     const find = () => [...this.transfers.values()].find((x) => x.room === room && x.hash === song.hash && x.variant === variant);
     let t = find();
     if (!t) {
@@ -1911,7 +1939,7 @@ export class RoomRegistry {
     } else {
       for (const m of room.members) {
         const lacks = song ? !this.hasSongForCurrentMode(m, song) : !m.levels.has(t.hash);
-        if (!lacks || (song && variantFor(m, song) !== t.variant)) continue;
+        if (!lacks || (song && this.variantFor(m, song) !== t.variant)) continue;
         m.levelState = Protocol.LevelFailed;
         fx.send(m.session.connectionId, Protocol.TransferFailed, { hash: t.hash, reason });
       }
@@ -2254,16 +2282,6 @@ function entryFor(song: SongInfo): LevelEntry {
     sizeNoVideo: song.sizeNoVideo,
     duration: song.duration,
   };
-}
-
-function variantFor(m: Member, song: SongInfo): string {
-  return song.kind === Protocol.KindOsu
-    ? m.session.osuSkipVideo && song.sizeNoVideo > 0 && song.sizeNoVideo < song.size
-      ? Protocol.VariantNoVideo
-      : Protocol.VariantFull
-    : m.session.fnfChartOnly
-      ? Protocol.VariantChartOnly
-      : Protocol.VariantFull;
 }
 
 function emptySong(): SongInfo {

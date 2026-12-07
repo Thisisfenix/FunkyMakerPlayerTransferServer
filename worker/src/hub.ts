@@ -258,6 +258,9 @@ export class Hub extends DurableObject<Env> {
           r.completeDownload(c, str(args[0]), bool(args[1]), typeof args[2] === "string" ? args[2] : null, fx),
         );
 
+      case "AbortUpload":
+        return this.run((fx) => r.abortUpload(c, str(args[0]), str(args[1]), str(args[2]), fx));
+
       // Match
       case "MatchLoaded":
         return this.run((fx) => r.matchLoaded(c, str(args[0]), fx));
